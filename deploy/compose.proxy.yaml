@@ -1,0 +1,12 @@
+# Added to compose.yaml when a proxy on the host terminates TLS: set COMPOSE_FILE=compose.yaml:compose.proxy.yaml in
+# .env. The web server answers plain HTTP on one loopback port and needs no certificate. Needs Compose 2.24.4 or later.
+
+services:
+  web:
+    command: [caddy, run, --config, /etc/caddy/Caddyfile.proxy, --adapter, caddyfile]
+    ports: !override
+      - 127.0.0.1:${TRACKER_PROXY_PORT:-8081}:80
+    volumes: !override
+      - caddy_data:/data
+      - caddy_config:/config
+      - caddy_logs:/var/log/caddy

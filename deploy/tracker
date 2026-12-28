@@ -1,0 +1,48 @@
+#!/bin/sh
+# The app image's entrypoint. One command per service, plus two health checks:
+#
+#   app        makes the Passport keys once, backs up before pending migrations, migrates, then serves PHP over FastCGI
+#   queue      runs queued jobs
+#   scheduler  runs the schedule
+#   health     answers whether php-fpm serves /up
+#   ready      answers whether the app boots on a database with no pending migrations
+set -eu
+cd /var/www/html
+
+case "${1:-app}" in
+    app)
+        if [ -z "${APP_KEY:-}" ]; then
+            echo "APP_KEY is not set in .env." >&2
+            exit 1
+        fi
+        mkdir -p storage/app/private storage/app/public storage/framework/cache/data storage/framework/sessions \
+            storage/framework/views storage/logs
+        [ -f storage/oauth-private.key ] || php artisan passport:keys --no-interaction
+        # An existing database with migrations pending is backed up first; a failed backup stops the start before
+        # anything is migrated.
+        if [ ! -s "$DB_DATABASE" ]; then
+            touch "$DB_DATABASE"
+        elif ! php artisan migrate:status --pending=1 >/dev/null; then
+            php artisan tracker:backup --no-interaction
+        fi
+        php artisan migrate --force --no-interaction
+        exec php-fpm
+        ;;
+    queue)
+        exec php artisan queue:work --tries=3
+        ;;
+    scheduler)
+        exec php artisan schedule:work
+        ;;
+    health)
+        SCRIPT_NAME=/index.php SCRIPT_FILENAME=/var/www/html/public/index.php REQUEST_METHOD=GET REQUEST_URI=/up \
+            QUERY_STRING= HTTP_ACCEPT=application/json \
+            cgi-fcgi -bind -connect 127.0.0.1:9000 | grep -q '"status":"up"'
+        ;;
+    ready)
+        exec php artisan migrate:status --pending=1
+        ;;
+    *)
+        exec "$@"
+        ;;
+esac

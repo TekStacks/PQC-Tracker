@@ -1,0 +1,39 @@
+# The tracker over plain HTTP, for a proxy on the host that holds the certificate. compose.proxy.yaml publishes it on
+# the host's loopback only.
+{
+	admin off
+	persist_config off
+	auto_https off
+	servers {
+		# The proxy reaches Caddy from the Docker network's gateway; its forwarded headers are passed to the app.
+		trusted_proxies static private_ranges
+	}
+}
+
+:80 {
+	root * /var/www/html/public
+	encode zstd gzip
+	header -Server
+	php_fastcgi app:9000
+	file_server
+
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 20MiB
+			roll_keep 100
+			roll_keep_for 2160h
+		}
+	}
+}
+
+# The health check: /up through PHP, on the container's loopback only.
+http://:8081 {
+	bind 127.0.0.1
+	handle /up {
+		root * /var/www/html/public
+		php_fastcgi app:9000
+	}
+	handle {
+		respond 404
+	}
+}

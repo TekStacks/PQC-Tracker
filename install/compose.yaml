@@ -1,0 +1,118 @@
+# The release stack, on the published images: Caddy in front, the app on php-fpm, its queue worker and its scheduler.
+
+# The project name prefixes the volumes holding the data. COMPOSE_PROJECT_NAME in .env, when set, replaces it.
+name: pqc-tracker
+
+# Each container's own output, capped so it cannot fill the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
+x-app: &app
+  image: ghcr.io/tekstacks/pqc-tracker-app:${TRACKER_VERSION:-latest}
+  restart: unless-stopped
+  logging: *logging
+  # Read only apart from the volumes and /tmp, with no capabilities.
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  env_file: .env
+  environment:
+    APP_ENV: production
+    APP_DEBUG: "false"
+    APP_URL: https://${TRACKER_HOSTNAME:?TRACKER_HOSTNAME is not set in .env}
+    DB_CONNECTION: sqlite
+    DB_DATABASE: /data/database.sqlite
+    SESSION_DRIVER: database
+    CACHE_STORE: database
+    QUEUE_CONNECTION: database
+    FILESYSTEM_DISK: local
+    LOG_CHANNEL: daily
+    LOG_DAILY_DAYS: 90
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+    TZ: ${TRACKER_TIMEZONE:-UTC}
+    BACKUP_PATH: /backups
+  volumes:
+    - storage:/var/www/html/storage
+    - database:/data
+    - ${TRACKER_BACKUP_DIR:?TRACKER_BACKUP_DIR is not set in .env}:/backups
+
+services:
+  # Healthy once php-fpm answers /up.
+  app:
+    <<: *app
+    command: app
+    healthcheck:
+      test: [CMD, tracker, health]
+      interval: 30s
+      timeout: 5s
+      start_period: 5m
+      start_interval: 2s
+
+  # The queue and the scheduler start once the app is healthy.
+  queue:
+    <<: *app
+    command: queue
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, tracker, ready]
+      interval: 60s
+      timeout: 20s
+      start_period: 1m
+      start_interval: 5s
+
+  scheduler:
+    <<: *app
+    command: scheduler
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, tracker, ready]
+      interval: 60s
+      timeout: 20s
+      start_period: 1m
+      start_interval: 5s
+
+  web:
+    image: ghcr.io/tekstacks/pqc-tracker-web:${TRACKER_VERSION:-latest}
+    restart: unless-stopped
+    logging: *logging
+    # Root inside the container, holding only the right to listen on 80 and 443.
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    environment:
+      TRACKER_HOSTNAME: ${TRACKER_HOSTNAME:?TRACKER_HOSTNAME is not set in .env}
+    ports:
+      - ${TRACKER_BIND:-0.0.0.0}:${TRACKER_HTTP_PORT:-80}:80
+      - ${TRACKER_BIND:-0.0.0.0}:${TRACKER_HTTPS_PORT:-443}:443
+    volumes:
+      - ${TRACKER_CERT:-/dev/null}:/certs/tracker.crt:ro
+      - ${TRACKER_KEY:-/dev/null}:/certs/tracker.key:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - caddy_logs:/var/log/caddy
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD-SHELL, "wget -q -O - --header 'Accept: application/json' http://127.0.0.1:8081/up | grep -q '\"status\":\"up\"'"]
+      interval: 30s
+      timeout: 5s
+      start_period: 1m
+      start_interval: 2s
+
+volumes:
+  storage:
+  database:
+  caddy_data:
+  caddy_config:
+  caddy_logs:

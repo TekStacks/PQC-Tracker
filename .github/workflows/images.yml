@@ -1,0 +1,118 @@
+# Builds the app and web images of a release tag for amd64 and arm64 and publishes them to ghcr.io, tagged with the
+# version and, for the newest release, latest. A tag whose version is not the one in VERSION builds nothing.
+name: Images
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      registry: ${{ steps.release.outputs.registry }}
+      latest: ${{ steps.release.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Release
+        id: release
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::$tag is not a version tag such as v1.2.3."
+              exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::$tag is not on main."
+              exit 1
+          fi
+          stamped=$(tr -d '[:space:]' < VERSION 2>/dev/null || true)
+          if [ "$stamped" != "${tag#v}" ]; then
+              echo "::error::VERSION holds '$stamped', not ${tag#v}."
+              exit 1
+          fi
+          newest=$(git tag --merged origin/main --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          latest=false
+          if [ "$tag" = "$newest" ]; then latest=true; fi
+          {
+              echo "version=${tag#v}"
+              echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+              echo "latest=$latest"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sign in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build
+        env:
+          REGISTRY: ${{ needs.release.outputs.registry }}
+          VERSION: ${{ needs.release.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        # The default builder pushes Docker media types, and imagetools cannot annotate an index made from those. The
+        # web image is built from the app stage, so its build reuses the first one's cache.
+        run: |
+          docker buildx create --use
+          for target in app web; do
+              docker buildx build --pull -f deploy/Dockerfile --target "$target" \
+                  --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+                  --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+                  --label "org.opencontainers.image.version=$VERSION" \
+                  --label "org.opencontainers.image.licenses=AGPL-3.0-or-later" \
+                  --output type=image,push=true,oci-mediatypes=true \
+                  -t "$REGISTRY/pqc-tracker-$target:$VERSION-$ARCH" .
+          done
+
+  publish:
+    needs: [release, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Sign in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Publish
+        env:
+          REGISTRY: ${{ needs.release.outputs.registry }}
+          VERSION: ${{ needs.release.outputs.version }}
+          LATEST: ${{ needs.release.outputs.latest }}
+        run: |
+          for target in app web; do
+              image="$REGISTRY/pqc-tracker-$target"
+              tags=(-t "$image:$VERSION")
+              if [ "$LATEST" = true ]; then tags+=(-t "$image:latest"); fi
+              docker buildx imagetools create \
+                  --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+                  "${tags[@]}" "$image:$VERSION-amd64" "$image:$VERSION-arm64"
+          done
